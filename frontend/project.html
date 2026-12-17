@@ -125,6 +125,23 @@
                         </label>
                     </div>
 
+                    <!-- Deploy Target Selector -->
+                    <div class="intent-group">
+                        <label class="intent-label">🚀 Deploy Target</label>
+                        <div class="tier-grid" style="grid-template-columns: 1fr 1fr;">
+                            <label class="tier-box active-cyan" id="deployModeLocal">
+                                <input type="radio" name="deploy_mode_radio" value="local" checked>
+                                <div class="tier-title">🐳 Local Docker</div>
+                                <div class="tier-cap">Localhost container</div>
+                            </label>
+                            <label class="tier-box" id="deployModeAws">
+                                <input type="radio" name="deploy_mode_radio" value="aws">
+                                <div class="tier-title">☁️ AWS Cloud</div>
+                                <div class="tier-cap">ECR + ECS Express</div>
+                            </label>
+                        </div>
+                    </div>
+
                     <!-- Execute Button -->
                     <button type="submit" id="deployBtn" class="btn-cyber-primary">
                         Execute Security Gate & Build →
@@ -229,10 +246,32 @@
                         <!-- Populated dynamically via JS -->
                     </div>
                 </div>
+
+                <!-- Local Container Lifecycle Management -->
+                <div class="gov-card" id="containersPanel" style="margin-top: 1.5rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                        <h4 style="margin: 0;">🐳 Local Managed Containers</h4>
+                        <button type="button" class="btn-secondary-outline" onclick="refreshContainers()" style="padding: 4px 12px; font-size: 0.8rem;">↻ Refresh</button>
+                    </div>
+                    <div id="containersList" style="font-size: 0.85rem; color: #94A3B8;">
+                        Loading containers...
+                    </div>
+                </div>
+
+                <!-- AWS Cloud Services Management -->
+                <div class="gov-card" id="awsServicesPanel" style="margin-top: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                        <h4 style="margin: 0;">☁️ AWS Cloud Services (ECS Express)</h4>
+                        <button type="button" class="btn-secondary-outline" onclick="refreshAwsServices()" style="padding: 4px 12px; font-size: 0.8rem;">↻ Refresh</button>
+                    </div>
+                    <div id="awsServicesList" style="font-size: 0.85rem; color: #94A3B8;">
+                        Loading AWS services...
+                    </div>
+                </div>
             </section>
         </main>
     </div>
 
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=3"></script>
 </body>
 </html>

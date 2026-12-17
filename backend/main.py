@@ -11,7 +11,22 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.file_manager import create_job_workspace, safe_extract_zip, cleanup_workspace
 from backend.security_gate import run_security_scan
-from backend.container_engine import detect_language_and_entrypoint, generate_dockerfile, build_container_image
+from backend.container_engine import (
+    detect_language_and_entrypoint,
+    generate_dockerfile,
+    build_container_image,
+    run_and_healthcheck_container,
+    list_managed_containers,
+    stop_and_remove_container,
+)
+from backend.aws_deployer import (
+    check_aws_status,
+    ensure_aws_prerequisites,
+    push_image_to_ecr,
+    deploy_to_ecs_express,
+    list_aws_services,
+    delete_aws_service,
+)
 
 app = FastAPI(
     title="AutoSec Cloud DevSecOps Engine",
@@ -38,7 +53,8 @@ async def deploy(
     file: UploadFile = File(...),
     budget_tier: str = Form("medium"),
     security_tier: str = Form("standard"),
-    dpdp_enabled: bool = Form(False)
+    dpdp_enabled: bool = Form(False),
+    deploy_mode: str = Form("local")
 ):
     """
     Main deployment pipeline endpoint.
@@ -82,6 +98,7 @@ async def deploy(
             "budget_tier": budget_tier,
             "security_tier": security_tier,
             "dpdp_enabled": dpdp_enabled,
+            "deploy_mode": deploy_mode,
             "filename": file.filename,
             "files_extracted": extracted_file_count
         }
@@ -119,10 +136,12 @@ async def deploy(
         image_tag = f"autosec-{uuid.uuid4().hex[:8]}"
         build_result = build_container_image(target_dir, image_tag, lang_info)
 
-        # 6. Metadata Simulation for DPDP & FinOps
+        # 6. Metadata for DPDP & FinOps
+        aws_region = "ap-south-1" if dpdp_enabled else "us-east-1"
         dpdp_metadata = {
             "enabled": dpdp_enabled,
-            "region": "ap-south-1 (Mumbai)" if dpdp_enabled else "us-east-1 (N. Virginia - Default)",
+            "region": f"{aws_region} ({'Mumbai' if dpdp_enabled else 'N. Virginia - Default'})",
+            "region_code": aws_region,
             "encryption": "AWS KMS Customer-Managed Key (AES-256 at Rest)" if dpdp_enabled else "AWS Managed Default Key",
             "kms_key_arn": f"arn:aws:kms:ap-south-1:123456789012:key/dpdp-autosec-{image_tag}" if dpdp_enabled else "None",
             "compliance_tag": "compliance: dpdp-ready" if dpdp_enabled else "compliance: standard",
@@ -137,19 +156,111 @@ async def deploy(
             "cost_status": "Budget Enforced"
         }
 
+        if deploy_mode == "aws":
+            if build_result.get("engine") != "Docker Engine (Native)":
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "ERROR",
+                        "passed": False,
+                        "message": "AWS Cloud deployment requires a running local Docker daemon to build and push the container image to ECR.",
+                        "intent": intent_summary,
+                        "language_detected": lang_info,
+                        "scan_results": scan_results,
+                        "container_build": build_result
+                    }
+                )
+
+            aws_status = check_aws_status()
+            if not aws_status.get("aws_available"):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "ERROR",
+                        "passed": False,
+                        "message": f"AWS CLI is not authenticated or unavailable: {aws_status.get('message')}",
+                        "intent": intent_summary,
+                        "language_detected": lang_info,
+                        "scan_results": scan_results,
+                        "container_build": build_result
+                    }
+                )
+
+            try:
+                account_id = aws_status["account_id"]
+                prereq_logs = ensure_aws_prerequisites(aws_region, account_id)
+                ecr_image_uri, ecr_logs = push_image_to_ecr(image_tag, aws_region, account_id)
+                aws_deploy = deploy_to_ecs_express(
+                    image_tag=image_tag,
+                    ecr_image_uri=ecr_image_uri,
+                    container_port=lang_info["default_port"],
+                    region=aws_region,
+                    account_id=account_id,
+                    budget_tier=budget_tier,
+                    dpdp_enabled=dpdp_enabled,
+                )
+                build_result["logs"].extend(prereq_logs + ecr_logs + aws_deploy["logs"])
+            except Exception as aws_err:
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "status": "ERROR",
+                        "passed": False,
+                        "message": str(aws_err),
+                        "intent": intent_summary,
+                        "language_detected": lang_info,
+                        "scan_results": scan_results,
+                        "container_build": build_result
+                    }
+                )
+
+            return {
+                "status": "SUCCESS",
+                "passed": True,
+                "verdict": scan_results["verdict"],
+                "deploy_mode": "aws",
+                "message": f"Security scan PASSED! Image pushed to ECR and ECS Express service '{image_tag}' is provisioning in {aws_region}.",
+                "intent": intent_summary,
+                "language_detected": lang_info,
+                "dockerfile": dockerfile_content,
+                "container_build": build_result,
+                "aws_deployment": aws_deploy,
+                "scan_results": scan_results,
+                "dpdp_compliance": dpdp_metadata,
+                "finops_governance": finops_metadata,
+                "local_endpoint": None
+            }
+
+        # Default: Local Docker Execution & Health Check
+        run_result = run_and_healthcheck_container(image_tag, lang_info, build_result)
+        build_result["logs"].extend(run_result["logs"])
+
+        health_ok = run_result["health_check"]["healthy"]
+        status_msg = (
+            f"Security scan PASSED cleanly! Container running and healthy at {run_result['local_endpoint']}."
+            if health_ok and not run_result["simulated"]
+            else (
+                "Security scan PASSED cleanly! Container image built & simulated locally."
+                if run_result["simulated"]
+                else f"Security scan PASSED & image built, but container health check failed: {run_result['health_check']['error']}"
+            )
+        )
+
         return {
             "status": "SUCCESS",
             "passed": True,
             "verdict": scan_results["verdict"],
-            "message": "Security scan PASSED cleanly! Container image built locally.",
+            "deploy_mode": "local",
+            "message": status_msg,
             "intent": intent_summary,
             "language_detected": lang_info,
             "dockerfile": dockerfile_content,
             "container_build": build_result,
+            "container_run": run_result,
             "scan_results": scan_results,
             "dpdp_compliance": dpdp_metadata,
             "finops_governance": finops_metadata,
-            "local_endpoint": f"http://localhost:{lang_info['default_port']}"
+            "local_endpoint": run_result["local_endpoint"]
         }
 
     finally:
@@ -194,7 +305,8 @@ async def deploy_sample(
     sample_id: str,
     budget_tier: str = Form("medium"),
     security_tier: str = Form("standard"),
-    dpdp_enabled: bool = Form(False)
+    dpdp_enabled: bool = Form(False),
+    deploy_mode: str = Form("local")
 ):
     """Triggers deployment for one of the pre-bundled test sample repositories."""
     sample_path = os.path.join(TEST_REPOS_DIR, sample_id)
@@ -220,11 +332,49 @@ async def deploy_sample(
                 file=upload_file,
                 budget_tier=budget_tier,
                 security_tier=security_tier,
-                dpdp_enabled=dpdp_enabled
+                dpdp_enabled=dpdp_enabled,
+                deploy_mode=deploy_mode
             )
 
     finally:
         shutil.rmtree(temp_zip_dir, ignore_errors=True)
+
+@app.get("/api/containers")
+def get_containers():
+    """Lists local AutoSec Cloud managed Docker containers."""
+    return list_managed_containers()
+
+@app.post("/api/containers/{container_name}/stop")
+def stop_container(container_name: str):
+    """Stops and removes a local AutoSec Cloud managed Docker container."""
+    try:
+        return stop_and_remove_container(container_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except RuntimeError as re_err:
+        raise HTTPException(status_code=404, detail=str(re_err))
+
+@app.get("/api/aws/status")
+def get_aws_status():
+    """Checks AWS CLI v2 authentication status."""
+    return check_aws_status()
+
+@app.get("/api/aws/services")
+def get_aws_services():
+    """Lists tracked AWS ECS Express Mode services and their live status/endpoint."""
+    return list_aws_services()
+
+@app.post("/api/aws/services/{service_name}/delete")
+def remove_aws_service(service_name: str):
+    """Deletes an AWS ECS Express Mode service."""
+    try:
+        return delete_aws_service(service_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except LookupError as le:
+        raise HTTPException(status_code=404, detail=str(le))
+    except RuntimeError as re_err:
+        raise HTTPException(status_code=502, detail=str(re_err))
 
 # Serve Static Assets & Logo
 LOGO_DIR = os.path.join(BASE_DIR, "logo")

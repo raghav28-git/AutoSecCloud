@@ -82,11 +82,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const btnClearFile = document.getElementById("btnClearFile");
     const deployForm = document.getElementById("deployForm");
 
-    // Tier Selector Radio Handling
+    // Tier Selector Radio Handling (scoped per .tier-grid)
     const tierBoxes = document.querySelectorAll(".tier-box");
     tierBoxes.forEach(box => {
         box.addEventListener("click", () => {
-            tierBoxes.forEach(b => b.classList.remove("active-cyan"));
+            const grid = box.closest(".tier-grid");
+            if (grid) {
+                grid.querySelectorAll(".tier-box").forEach(b => b.classList.remove("active-cyan"));
+            }
             box.classList.add("active-cyan");
             const radio = box.querySelector("input[type='radio']");
             if (radio) radio.checked = true;
@@ -142,12 +145,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const selectedRadio = document.querySelector("input[name='budget_tier_radio']:checked");
         const budgetTier = selectedRadio ? selectedRadio.value : "medium";
+        const selectedDeployMode = document.querySelector("input[name='deploy_mode_radio']:checked");
+        const deployMode = selectedDeployMode ? selectedDeployMode.value : "local";
 
         const formData = new FormData();
         formData.append("file", codeZipInput.files[0]);
         formData.append("budget_tier", budgetTier);
         formData.append("security_tier", document.getElementById("securityTier").value);
         formData.append("dpdp_enabled", document.getElementById("dpdpToggle").checked);
+        formData.append("deploy_mode", deployMode);
 
         await executePipeline("/api/deploy", formData);
     });
@@ -169,11 +175,14 @@ function switchTab(tabId) {
 async function deploySample(sampleId) {
     const selectedRadio = document.querySelector("input[name='budget_tier_radio']:checked");
     const budgetTier = selectedRadio ? selectedRadio.value : "medium";
+    const selectedDeployMode = document.querySelector("input[name='deploy_mode_radio']:checked");
+    const deployMode = selectedDeployMode ? selectedDeployMode.value : "local";
 
     const formData = new FormData();
     formData.append("budget_tier", budgetTier);
     formData.append("security_tier", document.getElementById("securityTier").value);
     formData.append("dpdp_enabled", document.getElementById("dpdpToggle").checked);
+    formData.append("deploy_mode", deployMode);
 
     await executePipeline(`/api/deploy-sample/${sampleId}`, formData);
 }
@@ -360,9 +369,39 @@ function renderThreatFeed(result) {
 function renderSuccessFeed(result) {
     const lang = result.language_detected || {};
     const build = result.container_build || {};
+    const run = result.container_run || {};
+    const awsDeploy = result.aws_deployment || null;
+    const isAwsMode = result.deploy_mode === "aws" && awsDeploy;
+    const health = run.health_check || {};
     const dpdp = result.dpdp_compliance || {};
     const finops = result.finops_governance || {};
     const buildLogs = (build.logs || []).join("\n");
+    const endpoint = result.local_endpoint || run.local_endpoint || `http://localhost:${lang.default_port || 8000}`;
+    const healthLabel = health.healthy
+        ? `✅ Healthy (HTTP ${health.status_code || 200}${run.simulated ? ' · Simulated' : ''})`
+        : `⚠️ Unhealthy (${escapeHtml(health.error || 'Unknown')})`;
+
+    const containerCardHtml = isAwsMode
+        ? `
+            <div class="gov-card">
+                <h4>☁️ AWS Cloud Deployment (ECS Express)</h4>
+                <div class="gov-item"><strong>Service Name:</strong> <code>${escapeHtml(awsDeploy.service_name)}</code></div>
+                <div class="gov-item"><strong>Region:</strong> ${escapeHtml(awsDeploy.region)}</div>
+                <div class="gov-item"><strong>ECR Image URI:</strong> <code style="word-break: break-all;">${escapeHtml(awsDeploy.ecr_image_uri)}</code></div>
+                <div class="gov-item"><strong>Status:</strong> <span style="color: #38BDF8;">${escapeHtml(awsDeploy.status)}</span></div>
+                <div class="gov-item" style="color: #94A3B8; font-size: 0.8rem;">Public HTTPS URL will appear in the <strong>AWS Cloud Services</strong> panel below once active.</div>
+            </div>
+        `
+        : `
+            <div class="gov-card">
+                <h4>🐳 Local Container Metadata</h4>
+                <div class="gov-item"><strong>Engine:</strong> ${build.engine}</div>
+                <div class="gov-item"><strong>Image Tag:</strong> <code>${build.image_tag}</code></div>
+                <div class="gov-item"><strong>Dockerfile:</strong> Generated automatically</div>
+                <div class="gov-item"><strong>Local Endpoint:</strong> <a href="${endpoint}" target="_blank" style="color: #38BDF8;">${endpoint}</a></div>
+                <div class="gov-item"><strong>Health Check:</strong> ${healthLabel}</div>
+            </div>
+        `;
 
     // Tab 1: Passed Banner & Overview
     document.getElementById("auditTab").innerHTML = `
@@ -384,12 +423,7 @@ function renderSuccessFeed(result) {
                 <div class="gov-item"><strong>Base Image:</strong> <code>${lang.base_image}</code></div>
                 <div class="gov-item"><strong>Exposed Port:</strong> ${lang.default_port}</div>
             </div>
-            <div class="gov-card">
-                <h4>🐳 Local Container Metadata</h4>
-                <div class="gov-item"><strong>Engine:</strong> ${build.engine}</div>
-                <div class="gov-item"><strong>Image Tag:</strong> <code>${build.image_tag}</code></div>
-                <div class="gov-item"><strong>Dockerfile:</strong> Generated automatically</div>
-            </div>
+            ${containerCardHtml}
         </div>
     `;
 
@@ -425,6 +459,8 @@ function renderSuccessFeed(result) {
             </div>
         </div>
     `;
+    refreshContainers();
+    refreshAwsServices();
 }
 
 function renderErrorFeed(errMsg) {
@@ -447,3 +483,129 @@ function escapeHtml(str) {
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#039;");
 }
+
+async function refreshContainers() {
+    const listEl = document.getElementById("containersList");
+    if (!listEl) return;
+
+    try {
+        const resp = await fetch("/api/containers");
+        const data = await resp.json();
+
+        if (!data.docker_available) {
+            listEl.innerHTML = `<span style="color: #FBBF24;">Docker daemon not active (${escapeHtml(data.message)}). Local containers will appear here when Docker is running.</span>`;
+            return;
+        }
+
+        const containers = data.containers || [];
+        if (containers.length === 0) {
+            listEl.innerHTML = `<span style="color: #94A3B8;">No AutoSec containers currently running or stopped.</span>`;
+            return;
+        }
+
+        listEl.innerHTML = containers.map(c => {
+            const isRunning = (c.state || "").toLowerCase() === "running";
+            const badgeColor = isRunning ? "#10B981" : "#94A3B8";
+            const openBtn = c.local_endpoint && isRunning
+                ? `<a href="${c.local_endpoint}" target="_blank" style="color: #38BDF8; text-decoration: none; margin-right: 0.75rem;">Open ↗</a>`
+                : "";
+            return `
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid rgba(148, 163, 184, 0.15);">
+                    <div>
+                        <strong style="color: #E2E8F0;">${escapeHtml(c.name)}</strong>
+                        <span style="margin-left: 0.5rem; font-size: 0.75rem; color: ${badgeColor};">● ${escapeHtml(c.status)}</span>
+                        <div style="font-size: 0.75rem; color: #94A3B8;">Image: <code>${escapeHtml(c.image)}</code>${c.ports ? ` · ${escapeHtml(c.ports)}` : ''}</div>
+                    </div>
+                    <div style="display: flex; align-items: center;">
+                        ${openBtn}
+                        <button type="button" onclick="stopContainer('${escapeHtml(c.name)}')" style="background: rgba(239, 68, 68, 0.15); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; cursor: pointer;">
+                            Stop & Remove
+                        </button>
+                    </div>
+                </div>
+            `;
+        }).join("");
+    } catch (err) {
+        listEl.innerHTML = `<span style="color: #FCA5A5;">Failed to load containers: ${escapeHtml(err.message)}</span>`;
+    }
+}
+
+async function stopContainer(name) {
+    try {
+        const resp = await fetch(`/api/containers/${encodeURIComponent(name)}/stop`, { method: "POST" });
+        if (!resp.ok) {
+            const err = await resp.json();
+            alert(err.detail || "Failed to stop container");
+        }
+    } catch (err) {
+        alert(`Error stopping container: ${err.message}`);
+    } finally {
+        refreshContainers();
+    }
+}
+
+async function refreshAwsServices() {
+    const listEl = document.getElementById("awsServicesList");
+    if (!listEl) return;
+
+    try {
+        const resp = await fetch("/api/aws/services");
+        const data = await resp.json();
+
+        if (!data.aws_available) {
+            listEl.innerHTML = `<span style="color: #FBBF24;">AWS CLI not authenticated (${escapeHtml(data.message)}). Run <code>aws login</code> on the host to enable cloud deployments.</span>`;
+            return;
+        }
+
+        const services = data.services || [];
+        if (services.length === 0) {
+            listEl.innerHTML = `<span style="color: #94A3B8;">No active AWS ECS Express services tracked.</span>`;
+            return;
+        }
+
+        listEl.innerHTML = services.map(s => {
+            const status = (s.status || "UNKNOWN").toUpperCase();
+            const badgeColor = status === "ACTIVE" ? "#10B981" : (status === "PROVISIONING" ? "#38BDF8" : "#FBBF24");
+            const openBtn = s.endpoint
+                ? `<a href="${escapeHtml(s.endpoint)}" target="_blank" style="background: rgba(56, 189, 248, 0.15); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; text-decoration: none; margin-right: 0.5rem;">Open HTTPS ↗</a>`
+                : `<span style="color: #94A3B8; font-size: 0.75rem; margin-right: 0.5rem;">Endpoint provisioning...</span>`;
+            return `
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid rgba(148, 163, 184, 0.15);">
+                    <div>
+                        <strong style="color: #E2E8F0;">${escapeHtml(s.service_name)}</strong>
+                        <span style="margin-left: 0.5rem; font-size: 0.75rem; color: ${badgeColor};">● ${escapeHtml(status)}</span>
+                        <div style="font-size: 0.75rem; color: #94A3B8;">Region: <code>${escapeHtml(s.region)}</code> · Tier: ${escapeHtml((s.budget_tier || "medium").toUpperCase())}${s.dpdp_enabled ? " · 🇮🇳 DPDP" : ""}</div>
+                    </div>
+                    <div style="display: flex; align-items: center;">
+                        ${openBtn}
+                        <button type="button" onclick="deleteAwsService('${escapeHtml(s.service_name)}')" style="background: rgba(239, 68, 68, 0.2); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.5); border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; cursor: pointer;">
+                            Delete from AWS
+                        </button>
+                    </div>
+                </div>
+            `;
+        }).join("");
+    } catch (err) {
+        listEl.innerHTML = `<span style="color: #FCA5A5;">Failed to load AWS services: ${escapeHtml(err.message)}</span>`;
+    }
+}
+
+async function deleteAwsService(name) {
+    if (!confirm(`Delete AWS ECS Express service '${name}'?`)) return;
+    try {
+        const resp = await fetch(`/api/aws/services/${encodeURIComponent(name)}/delete`, { method: "POST" });
+        if (!resp.ok) {
+            const err = await resp.json();
+            alert(err.detail || "Failed to delete AWS service");
+        }
+    } catch (err) {
+        alert(`Error deleting AWS service: ${err.message}`);
+    } finally {
+        refreshAwsServices();
+    }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    refreshContainers();
+    refreshAwsServices();
+});
